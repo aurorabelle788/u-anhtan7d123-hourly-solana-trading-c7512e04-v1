@@ -26,6 +26,16 @@
 
 import { runBars, type BarsState, type Batch, type OrderInput } from './vendor/makefun-bars.ts';
 
+// Indicator periods, named once so the Wilder/EMA smoothing arithmetic in
+// Tracker below reads as the textbook formulas instead of bare 13/14/22.
+const RSI_PERIOD = 14;
+const EMA_PERIOD = 21;
+// Position cost includes the 10 bps buy fee; multiplying by this factor
+// strips it back out so exit thresholds measure the pure price move.
+const FEE_STRIP_FACTOR = 0.999;
+// Basis-point denominator for equity-share sizing (2000 bps = 20%).
+const BPS_DENOMINATOR = 10000n;
+
 const CFG = {
   rsiCeiling: 38, // enter only below this RSI(14)
   stretchBelowEma: 0.02, // and at least this far under EMA(21)
@@ -46,6 +56,8 @@ const CFG = {
   microSymbols: ['SOL', 'WETH', 'JITOSOL'],
   guardFromBar: 40,
   guardProjectedBelow: 10,
+  guardCadenceBars: 3, // guard may fire only every this many bars...
+  guardCadenceOffset: 1, // ...on bars where seq % cadence === offset
 } as const;
 
 /** Per-symbol indicator state: Wilder RSI(14) and EMA(21) over closes. */
@@ -62,10 +74,15 @@ class Tracker {
       this.ema = close;
     } else {
       const move = close - this.lastClose;
-      this.avgGain = (this.avgGain * 13 + Math.max(move, 0)) / 14;
-      this.avgLoss = (this.avgLoss * 13 + Math.max(-move, 0)) / 14;
+      // Wilder smoothing: keep (period - 1)/period of the average, fold in
+      // 1/period of the latest move.
+      this.avgGain =
+        (this.avgGain * (RSI_PERIOD - 1) + Math.max(move, 0)) / RSI_PERIOD;
+      this.avgLoss =
+        (this.avgLoss * (RSI_PERIOD - 1) + Math.max(-move, 0)) / RSI_PERIOD;
       this.rsi = this.avgLoss === 0 ? 100 : 100 - 100 / (1 + this.avgGain / this.avgLoss);
-      this.ema = close * (2 / 22) + this.ema * (1 - 2 / 22);
+      const emaAlpha = 2 / (EMA_PERIOD + 1);
+      this.ema = close * emaAlpha + this.ema * (1 - emaAlpha);
     }
     this.lastClose = close;
   }
@@ -167,11 +184,11 @@ class DipBot {
       if (!holding || close === undefined) continue;
       holding.peakClose = Math.max(holding.peakClose, close);
 
-      // Entry price with the 10 bps buy fee stripped back out (x0.999):
+      // Entry price with the buy fee stripped back out (FEE_STRIP_FACTOR):
       // cost includes that fee, but exits are defined on the price move.
       const qtyScale = state.symbols.get(symbol)!.qty_scale;
       const entryPrice =
-        ((Number(pos.cost) / 10 ** state.hello.capital.quote_scale) * 0.999) /
+        ((Number(pos.cost) / 10 ** state.hello.capital.quote_scale) * FEE_STRIP_FACTOR) /
         (Number(pos.qty) / 10 ** qtyScale);
       const gain = entryPrice > 0 ? close / entryPrice - 1 : 0;
       const heldBars = seq - holding.openedAtSeq;
@@ -217,7 +234,7 @@ class DipBot {
 
     for (const { symbol } of candidates) {
       if (slots <= 0) break;
-      let amount = (state.equity * CFG.equityShareBps) / 10000n;
+      let amount = (state.equity * CFG.equityShareBps) / BPS_DENOMINATOR;
       const room = state.weightRoom(symbol);
       if (amount > room) amount = room;
       if (amount > cashLeft) amount = cashLeft;
@@ -251,7 +268,11 @@ class DipBot {
     orders: OrderInput[],
   ): bigint {
     const projected = this.filledCount + state.positions.size + orders.length;
-    if (seq < CFG.guardFromBar || projected >= CFG.guardProjectedBelow || seq % 3 !== 1) {
+    if (
+      seq < CFG.guardFromBar ||
+      projected >= CFG.guardProjectedBelow ||
+      seq % CFG.guardCadenceBars !== CFG.guardCadenceOffset
+    ) {
       return cashLeft;
     }
     for (const symbol of CFG.microSymbols) {
